@@ -1449,32 +1449,35 @@ _prDriverSetup(
     if ((pc = ppdCacheCreateWithPPD(ppd)) != NULL)
       ppd->cache = pc;
 
-    for (i = 0; i < 2; i ++)
+    if (pc)
     {
-      for (j = 0; j < 3; j ++)
+      for (i = 0; i < 2; i ++)
       {
-	snprintf(buf, sizeof(buf), "Presets for %s, %s:",
-		 i == 1 ? "color" : "gray",
-		 j == 0 ? "draft" : (j == 1 ? "normal" : "high"));
-	for (k = 0; k < pc->num_presets[i][j]; k ++)
+	for (j = 0; j < 3; j ++)
+	{
+	  snprintf(buf, sizeof(buf), "Presets for %s, %s:",
+		   i == 1 ? "color" : "gray",
+		   j == 0 ? "draft" : (j == 1 ? "normal" : "high"));
+	  for (k = 0; k < pc->num_presets[i][j]; k ++)
+	    snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), " %s=%s",
+		    pc->presets[i][j][k].name, pc->presets[i][j][k].value);
+	  papplLog(system, PAPPL_LOGLEVEL_DEBUG, "%s", buf);
+	}
+      }
+      for (i = 0; i < 5; i ++)
+      {
+	snprintf(buf, sizeof(buf), "Optimize presets %s:",
+		(i == 0 ? "automatic" :
+		 (i == 1 ? "photo" :
+		  (i == 2 ? "graphics" :
+		   (i == 3 ? "text" :
+		    "text and graphics")))));
+	for (k = 0; k < pc->num_optimize_presets[i]; k ++)
 	  snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), " %s=%s",
-		  pc->presets[i][j][k].name, pc->presets[i][j][k].value);
+		   pc->optimize_presets[i][k].name,
+		   pc->optimize_presets[i][k].value);
 	papplLog(system, PAPPL_LOGLEVEL_DEBUG, "%s", buf);
       }
-    }
-    for (i = 0; i < 5; i ++)
-    {
-      snprintf(buf, sizeof(buf), "Optimize presets %s:",
-	      (i == 0 ? "automatic" :
-	       (i == 1 ? "photo" :
-		(i == 2 ? "graphics" :
-		 (i == 3 ? "text" :
-		  "text and graphics")))));
-      for (k = 0; k < pc->num_optimize_presets[i]; k ++)
-	snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), " %s=%s",
-		 pc->optimize_presets[i][k].name,
-		 pc->optimize_presets[i][k].value);
-      papplLog(system, PAPPL_LOGLEVEL_DEBUG, "%s", buf);
     }
 
     //
@@ -1484,6 +1487,13 @@ _prDriverSetup(
     // Callback functions end general properties
     driver_data->extension =
       (pr_driver_extension_t *)calloc(1, sizeof(pr_driver_extension_t));
+    if (!driver_data->extension)
+    {
+      papplLog(system, PAPPL_LOGLEVEL_ERROR,
+	       "Unable to allocate memory for driver extension data.");
+      ppdClose(ppd);
+      return (false);
+    }
     extension = (pr_driver_extension_t *)driver_data->extension;
     extension->ppd                  = ppd;
     extension->ipp_name_lookup      = NULL;
@@ -1564,7 +1574,13 @@ _prDriverSetup(
 		 "Creating physical PPD file for the CUPS filter: %s",
 		 tempfile);
 	while ((bytes = cupsFileRead(tempfp, buf, sizeof(buf))) > 0)
-	  bytes = write(tempfd, buf, bytes);
+	  if (write(tempfd, buf, bytes) != bytes)
+	  {
+	    papplLog(system, PAPPL_LOGLEVEL_ERROR,
+		     "Unable to write the whole physical PPD file for the "
+		     "CUPS filter: %s", tempfile);
+	    break;
+	  }
 	cupsFileClose(tempfp);
 	close(tempfd);
 	extension->temp_ppd_name = strdup(tempfile);
@@ -4084,6 +4100,16 @@ _prSetupDriverList(pr_printer_app_global_data_t *global_data)
       free(drivers);
     drivers = (pappl_pr_driver_t *)calloc(num_drivers + PPD_MAX_PROD,
 					  sizeof(pappl_pr_driver_t));
+    if (!drivers)
+    {
+      papplLog(system, PAPPL_LOGLEVEL_ERROR,
+	       "Unable to allocate memory for the driver list (%d PPD files "
+	       "found).", num_drivers);
+      cupsArrayDelete(ppds);
+      global_data->num_drivers = 0;
+      global_data->drivers = NULL;
+      return;
+    }
     // Create list of PPD file paths
     if (ppd_paths)
       cupsArrayDelete(ppd_paths);

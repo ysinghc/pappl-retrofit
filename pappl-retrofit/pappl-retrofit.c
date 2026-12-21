@@ -20,6 +20,7 @@
 #endif
 
 #include <pappl-retrofit/pappl-retrofit-private.h>
+#include <pappl-retrofit/child-log-private.h>
 #include <pappl-retrofit/pappl1-private.h>
 #include <pappl-retrofit/libcups2-private.h>
 
@@ -1622,8 +1623,17 @@ _prDriverSetup(
 
     if (stream_format == NULL || ptr == NULL)
     {
-      papplLog(system, PAPPL_LOGLEVEL_ERROR,
-	       "No format found for printing in streaming mode");
+      free(ptr);
+      // Name the missing filters, usually a wrong filter directory
+      ptr = _prPPDMissingFilters(ppd->num_filters, ppd->filters,
+				 global_data->filter_dir);
+      if (ptr)
+	papplLog(system, PAPPL_LOGLEVEL_ERROR,
+		 "No format found for printing in streaming mode (CUPS filters not found in %s: %s); set the \"filter-directory\" server option or FILTER_DIR to the directory holding them",
+		 global_data->filter_dir, ptr);
+      else
+	papplLog(system, PAPPL_LOGLEVEL_ERROR,
+		 "No format found for printing in streaming mode");
       free(ptr);
       // We do the removal of the PPD cache separately to assure that
       // the function of libppd (and not of libcups) is used, as in
@@ -3637,6 +3647,20 @@ _prPollDeviceOptionDefaults(
       for (k = 0; k < 100; k ++)
       {
 	//
+	// No room left for the rest of the line? Then it is no valid
+	// answer, do not wait for more data which cannot be read...
+	//
+
+	if (bufptr >= buf + sizeof(buf) - 1)
+	{
+	  papplLogPrinter(printer, PAPPL_LOGLEVEL_WARN,
+			  "Answer to query for option %s too long",
+			  option->keyword);
+	  status = 1;
+	  break;
+	}
+
+	//
 	// Read answer from device ...
 	//
 
@@ -3682,13 +3706,13 @@ _prPollDeviceOptionDefaults(
 
 	bytes = bufptr - buf;
 
-	for (bufptr --; bufptr >= buf; bufptr --)
-	  if (isspace(*bufptr & 255) || iscntrl(*bufptr & 255))
-	    *bufptr = '\0';
-	  else
-	    break;
+	while (bufptr > buf &&
+	       (isspace(bufptr[-1] & 255) || iscntrl(bufptr[-1] & 255)))
+	  *(--bufptr) = '\0';
 
-	for (bufptr = buf; isspace(*bufptr & 255) || iscntrl(*bufptr & 255);
+	// Stop at the end of the string, iscntrl() is true for '\0'
+	for (bufptr = buf;
+	     *bufptr && (isspace(*bufptr & 255) || iscntrl(*bufptr & 255));
 	     bufptr ++);
 
 	if (bufptr > buf)
@@ -4082,7 +4106,9 @@ _prSetupDriverList(pr_printer_app_global_data_t *global_data)
 	     !strncasecmp(ppd->record.products[0], "Generic", 7)) &&
 	    _prPPDTypeMatchesStreamFormats(ppd->record.type, global_data->config))
 	{
-	  generic_ppd = ppd->record.name;
+	  // Copy the name, the list entry gets freed in the loop below
+	  // while the name is still compared with the following entries
+	  generic_ppd = strdup(ppd->record.name);
 	  break;
 	}
       }
@@ -4105,6 +4131,7 @@ _prSetupDriverList(pr_printer_app_global_data_t *global_data)
       papplLog(system, PAPPL_LOGLEVEL_ERROR,
 	       "Unable to allocate memory for the driver list (%d PPD files "
 	       "found).", num_drivers);
+      free(generic_ppd);
       cupsArrayDelete(ppds);
       global_data->num_drivers = 0;
       global_data->drivers = NULL;
@@ -4125,6 +4152,7 @@ _prSetupDriverList(pr_printer_app_global_data_t *global_data)
       if (!ppd_path)
       {
 	papplLog(system, PAPPL_LOGLEVEL_ERROR, "Unable to allocate memory");
+	free(generic_ppd);
 	return;
       }
       ppd_path->driver_name = strdup("generic");
@@ -4449,6 +4477,8 @@ _prSetupDriverList(pr_printer_app_global_data_t *global_data)
       }
       free(ppd);
     }
+
+    free(generic_ppd);
 
     // Free the compiled regular expression
     if (driver_re)
@@ -5063,6 +5093,13 @@ _prSystemCB(pappl_len_t    num_options,	// I - Number of options
 
   global_data->system = system;
 
+  // Filter functions run in fork()ed children which must not call PAPPL's
+  // logging functions; relay their log messages through the main process
+  if (!_prChildLogStart(system, _prChildLogCB))
+    papplLog(system, PAPPL_LOGLEVEL_WARN,
+	     "Unable to start the log relay for filter processes: %s",
+	     strerror(errno));
+
   // Honor "private-server", as PAPPL does. Do not create any TCP
   // listener at all, leaving only the domain socket PAPPL's mainloop
   // creates.
@@ -5078,6 +5115,10 @@ _prSystemCB(pappl_len_t    num_options,	// I - Number of options
   // Extra setup steps for the system (like adding buttos/pages)
   if (global_data->config->extra_setup_cb)
     (global_data->config->extra_setup_cb)(global_data);
+
+  // "Add LPD Printer" page, PAPPL's "Add Printer" page cannot set up
+  // LPD queues (they need a host and a queue name)
+  _prSetupAddLPDPrinterPage(global_data);
 
   papplSystemSetFooterHTML(system, global_data->config->web_if_footer);
   papplSystemSetSaveCallback(system, (pappl_save_cb_t)papplSystemSaveState,

@@ -75,6 +75,7 @@ prRetroFitPrinterApp(pr_printer_app_config_t *printer_app_config,
   memset(&global_data, 0, sizeof(global_data));
   global_data.config = printer_app_config;
   pthread_mutex_init(&global_data.temp_ppd_mutex, NULL);
+  pthread_mutex_init(&global_data.update_mutex, NULL);
   global_data.temp_ppd_files =
     cupsArrayNew(_prCompareStrings, NULL, NULL, 0, NULL, _prFreeString);
 
@@ -103,6 +104,7 @@ prRetroFitPrinterApp(pr_printer_app_config_t *printer_app_config,
     cupsArrayDelete(global_data.temp_ppd_files);
   }
   pthread_mutex_destroy(&global_data.temp_ppd_mutex);
+  pthread_mutex_destroy(&global_data.update_mutex);
 
   // Clean up
   cupsArrayDelete(global_data.config->spooling_conversions);
@@ -1443,12 +1445,21 @@ _prDriverSetup(
     }
 
     papplLog(system, PAPPL_LOGLEVEL_DEBUG,
-	     "Using PPD %s: %s", ppd_path->ppd_path, ppd->nickname);
+	     "Using PPD %s: %s", ppd_path->ppd_path,
+	     ppd->nickname ? ppd->nickname : "(no NickName)");
 
     ppdMarkDefaults(ppd);
 
-    if ((pc = ppdCacheCreateWithPPD(ppd)) != NULL)
-      ppd->cache = pc;
+    if ((pc = ppdCacheCreateWithPPD(ppd)) == NULL)
+    {
+      // The rest of the driver setup cannot do without the PPD cache
+      papplLog(system, PAPPL_LOGLEVEL_ERROR,
+	       "PPD %s: Unable to create the PPD cache, PPD file not usable.",
+	       ppd_path->ppd_path);
+      ppdClose(ppd);
+      return (false);
+    }
+    ppd->cache = pc;
 
     if (pc)
     {
@@ -1529,9 +1540,11 @@ _prDriverSetup(
     driver_data->format             = "application/vnd.printer-specific";
     driver_data->orient_default     = IPP_ORIENT_NONE;
 
-    // Make and model
+    // Make and model, a PPD file does not need to have a *NickName
     strncpy(driver_data->make_and_model,
-	    ppd->nickname,
+	    ppd->nickname ? ppd->nickname :
+	    (ppd->modelname ? ppd->modelname :
+	     search_ppd_path.driver_name),
 	    sizeof(driver_data->make_and_model) - 1);
 
     // In case of a PPD for a PostScript printer is a filter defined
@@ -2140,9 +2153,6 @@ _prDriverSetup(
   {
     if (!update)
       choice = ppdFindMarkedChoice(ppd, pc->source_option);
-    else
-      for (i = 0; i < driver_data->num_source; i ++)
-	free((char *)(driver_data->source[i]));
     def_source = NULL;
     papplLog(system, PAPPL_LOGLEVEL_DEBUG,
 	     "Media source entries:");
@@ -2194,9 +2204,6 @@ _prDriverSetup(
   {
     if (!update)
       choice = ppdFindMarkedChoice(ppd, "MediaType");
-    else
-      for (i = 0; i < driver_data->num_type; i ++)
-	free((char *)(driver_data->type[i]));
     def_type = NULL;
     papplLog(system, PAPPL_LOGLEVEL_DEBUG,
 	     "Media type entries:");
@@ -2278,9 +2285,6 @@ _prDriverSetup(
 	 (choice = ppdFindChoice(option, val)) == NULL))
       choice = ppdFindMarkedChoice(ppd, "PageSize");
   }
-  else
-    for (i = 0; i < driver_data->num_media; i ++)
-      free((char *)(driver_data->media[i]));
   def_media = NULL;
   j = 0;
 
@@ -2636,11 +2640,7 @@ _prDriverSetup(
     if (!update)
       choice = ppdFindMarkedChoice(ppd, "OutputBin");
     else
-    {
       def_bin = strdup(driver_data->bin[driver_data->bin_default]);
-      for (i = 0; i < driver_data->num_bin; i ++)
-	free((char *)(driver_data->bin[i]));
-    }
     driver_data->bin_default = 0;
     for (i = 0, j = 0, pwg_map = pc->bins;
 	 i < count && j < PAPPL_MAX_BIN;
@@ -2688,11 +2688,8 @@ _prDriverSetup(
   // Clean up old option lists on update
   if (update)
     for (i = 0; i < driver_data->num_vendor && i < PAPPL_MAX_VENDOR; i ++)
-    {
-      free((char *)(driver_data->vendor[i]));
       if (extension->vendor_ppd_options[i])
 	free((char *)(extension->vendor_ppd_options[i]));
-    }
 
   // Go through all the options of the PPD file
   driver_data->num_vendor = 0;
@@ -3846,6 +3843,7 @@ _prPrinterUpdateForInstallableOptions(
                          *vendor_attrs;
   ipp_attribute_t        *attr;
   char                   buf1[1024], buf2[4096];
+  pappl_pr_driver_data_t old_data;      // Driver data before the update
   pr_driver_extension_t  *extension =
     (pr_driver_extension_t *)driver_data.extension;
 
@@ -3856,6 +3854,13 @@ _prPrinterUpdateForInstallableOptions(
   
   // Get system...
   system = papplPrinterGetSystem(printer);
+
+  // PAPPL calls the status callback without lock, so several threads can
+  // get here at once. Serialize the update and re-read the driver data,
+  // as another thread may have updated (and freed the strings of) the
+  // copy we got passed.
+  pthread_mutex_lock(&extension->global_data->update_mutex);
+  papplPrinterGetDriverData(printer, &driver_data);
 
   papplLogPrinter(printer, PAPPL_LOGLEVEL_DEBUG,
 		  "Updating printer's driver data and attributes to the installable accessories settings.");
@@ -3935,6 +3940,10 @@ _prPrinterUpdateForInstallableOptions(
     // settings
     driver_attrs = papplPrinterGetDriverAttributes(printer);
 
+    // The printer's attributes still point to the old strings, keep them
+    // until the new driver data is set
+    old_data = driver_data;
+
     // Update the driver data to correspond with the printer hardware
     // accessory configuration ("Installable Options" in the PPD)
     _prDriverSetup(system, NULL, NULL, NULL, &driver_data, &driver_attrs,
@@ -3964,13 +3973,27 @@ _prPrinterUpdateForInstallableOptions(
 			driver_data.vendor[i]);
     }
 
-    // Save the updated driver data back to the printer
-    papplPrinterSetDriverData(printer, &driver_data, vendor_attrs);
+    // Save the updated driver data back to the printer, if this fails,
+    // the printer keeps the old strings and we free the new ones
+    if (!papplPrinterSetDriverData(printer, &driver_data, vendor_attrs))
+      old_data = driver_data;
 
     // Clean up
     ippDelete(driver_attrs);
     ippDelete(vendor_attrs);
+    for (i = 0; i < old_data.num_source; i ++)
+      free((char *)(old_data.source[i]));
+    for (i = 0; i < old_data.num_type; i ++)
+      free((char *)(old_data.type[i]));
+    for (i = 0; i < old_data.num_media; i ++)
+      free((char *)(old_data.media[i]));
+    for (i = 0; i < old_data.num_bin; i ++)
+      free((char *)(old_data.bin[i]));
+    for (i = 0; i < old_data.num_vendor && i < PAPPL_MAX_VENDOR; i ++)
+      free((char *)(old_data.vendor[i]));
   }
+
+  pthread_mutex_unlock(&extension->global_data->update_mutex);
 }
 
 

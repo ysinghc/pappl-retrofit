@@ -31,7 +31,7 @@
 //                  4 binary bytes are encoded into 5 printable
 //                  characters. If the supplied data cannot be divided
 //                  into groups of 4, the remaining 1, 2, or 3 bytes
-//                  will be held by the function and on the next call
+//                  will be held in the job data and on the next call
 //                  the data will get preceded by these bytes. This
 //                  way the data to be encoded can be supplied in
 //                  arbitrary portions. On the last call the last_data
@@ -43,6 +43,7 @@
 
 void
 _prASCII85(FILE                *outputfp,
+	   pr_job_data_t       *job_data,	// I - Job data (encoder state)
 	   const unsigned char *data,		// I - Data to encode
 	   int                 length,		// I - Number of bytes to encode
 	   int                 last_data)	// I - Last portion of data?
@@ -50,11 +51,13 @@ _prASCII85(FILE                *outputfp,
   unsigned              i;
   unsigned	        b;			// Binary data word */
   unsigned char	        c[5];			// ASCII85 encoded chars */
-  static int	        col = 0;		// Current column */
-  static unsigned char  remaining[3];           // Remaining bytes which do
-                                                // not complete 4 to be encoded
-                                                // Keep them for next call
-  static unsigned int   num_remaining = 0;
+  int		        col = job_data->ascii85_col;
+					// Current column */
+  unsigned char	        *remaining = job_data->ascii85_remaining;
+					// Remaining bytes which do
+					// not complete 4 to be encoded
+					// Keep them for next call
+  unsigned int	        num_remaining = job_data->ascii85_num_remaining;
 
 
   // Prevent possible negative lengths...
@@ -76,7 +79,8 @@ _prASCII85(FILE                *outputfp,
 	{
 	  if (length)
 	    memcpy(remaining + num_remaining, data, length);
-	  num_remaining = i;
+	  job_data->ascii85_col = col;
+	  job_data->ascii85_num_remaining = i;
 	  return;
 	}
       }
@@ -129,6 +133,9 @@ _prASCII85(FILE                *outputfp,
     col = 0;
     num_remaining = 0;
   }
+
+  job_data->ascii85_col = col;
+  job_data->ascii85_num_remaining = num_remaining;
 }
 
 
@@ -395,7 +402,8 @@ _prCreateJobData(pappl_job_t *job,
   ipp_t                 *attrs;         // IPP Attributes structure
   ipp_t		        *media_col,	// media-col IPP structure
                         *media_size;	// media-size IPP structure
-  ipp_attribute_t       *attr;
+  ipp_attribute_t       *attr,
+                        *def_attr;      // Printer default of vendor option
   int                   pcm;            // Print color mode: 0: mono,
                                         // 1: color (for presets)
   int                   pq;             // IPP Print quality value (for presets)
@@ -734,11 +742,24 @@ _prCreateJobData(pappl_job_t *job,
       param ++;
       papplLogJob(job, PAPPL_LOGLEVEL_DEBUG, "  Custom parameter: %s", param);
     }
+    // Use the job's value if it is a string or has the same syntax as
+    // the printer default (boolean options, integer custom parameters),
+    // otherwise fall back to the printer default
+    snprintf(buf, sizeof(buf), "%s-default", driver_data.vendor[i]);
+    def_attr = ippFindAttribute(driver_attrs, buf, IPP_TAG_ZERO);
     if ((attr = papplJobGetAttribute(job, driver_data.vendor[i])) == NULL ||
-	ippGetString(attr, 0, NULL) == NULL)
+	(ippGetString(attr, 0, NULL) == NULL &&
+	 (def_attr == NULL ||
+	  ippGetValueTag(attr) != ippGetValueTag(def_attr))))
+      attr = def_attr;
+    else if (ippGetValueTag(attr) == IPP_TAG_INTEGER)
     {
-      snprintf(buf, sizeof(buf), "%s-default", driver_data.vendor[i]);
-      attr = ippFindAttribute(driver_attrs, buf, IPP_TAG_ZERO);
+      // Only accept integer values in the supported range
+      snprintf(buf, sizeof(buf), "%s-supported", driver_data.vendor[i]);
+      if (!ippContainsInteger(ippFindAttribute(driver_attrs, buf,
+					       IPP_TAG_RANGE),
+			      ippGetInteger(attr, 0)))
+	attr = def_attr;
     }
 
     choicestr = NULL;
@@ -913,6 +934,7 @@ _prCreateJobData(pappl_job_t *job,
   if (!filter_data)
   {
     papplLogJob(job, PAPPL_LOGLEVEL_ERROR, "Unable to allocate memory");
+    cupsFreeOptions(num_options, options);
     free(job_data);
     return (NULL);
   }
@@ -945,6 +967,11 @@ _prCreateJobData(pappl_job_t *job,
   if (!filter_data_ext)
   {
     papplLogJob(job, PAPPL_LOGLEVEL_ERROR, "Unable to allocate memory");
+    free(filter_data->printer);
+    free(filter_data->job_user);
+    free(filter_data->job_title);
+    cupsFreeOptions(num_options, options);
+    free(filter_data);
     free(job_data);
     return (NULL);
   }
@@ -1013,7 +1040,11 @@ _prFilter(
   papplLogJob(job, PAPPL_LOGLEVEL_DEBUG,
 	      "Printing job in spooling mode");
 
-  job_data = _prCreateJobData(job, job_options);
+  if ((job_data = _prCreateJobData(job, job_options)) == NULL)
+  {
+    papplJobDeletePrintOptions(job_options);
+    return (false);
+  }
   filter_data_ext =
     (ppd_filter_data_ext_t *)cfFilterDataGetExt(job_data->filter_data,
 						PPD_FILTER_DATA_EXT);
@@ -1898,7 +1929,8 @@ _prRasterPrepareJob(
 	      starttype);
 
   // Load PPD file and determine the PPD options equivalent to the job options
-  job_data = _prCreateJobData(job, options);
+  if ((job_data = _prCreateJobData(job, options)) == NULL)
+    return (NULL);
   papplLogJob(job, PAPPL_LOGLEVEL_DEBUG,
 	      "Filtering data to get format %s to send off to the driver or device",
 	      job_data->stream_format->dsttype);
@@ -2327,12 +2359,13 @@ prPSRasterEndPage(
       memset(pixels, 0xff, options->header.cupsBytesPerLine);
     for (; job_data->line_count < options->header.cupsHeight;
 	 job_data->line_count ++)
-      _prASCII85(devout, pixels, options->header.cupsBytesPerLine, 0);
+      _prASCII85(devout, job_data, pixels, options->header.cupsBytesPerLine,
+		 0);
     free (pixels);
   }
 
   // Flush out remaining bytes of the bitmap 
-  _prASCII85(devout, NULL, 0, 1);
+  _prASCII85(devout, job_data, NULL, 0, 1);
 
   // Finish page and get it printed
   fprintf(devout, "grestore\n");
@@ -2369,7 +2402,9 @@ prPSRasterStartJob(
   if (!job_data)
     return (false);
 
-  job_data->device_file = fdopen(job_data->device_fd, "w");
+  // Write to a duplicate of the descriptor, so that fclose() in
+  // prPSRasterEndJob() leaves device_fd for cfFilterPClose()
+  job_data->device_file = fdopen(dup(job_data->device_fd), "w");
 
   global_data = job_data->global_data;
   devout = job_data->device_file;
@@ -2551,7 +2586,7 @@ prPSRasterWriteLine(
   devout = job_data->device_file;
 
   if (job_data->line_count < options->header.cupsHeight)
-    _prASCII85(devout, pixels, options->header.cupsBytesPerLine, 0);
+    _prASCII85(devout, job_data, pixels, options->header.cupsBytesPerLine, 0);
   job_data->line_count ++;
 
   return (true);
